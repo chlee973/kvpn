@@ -319,6 +319,8 @@ final class KVPN: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var pendingURLs = [URL]()
     var item: NSStatusItem!
     var menu = NSMenu()
+    var terminalMenuItem: NSMenuItem!
+    var terminalSeparator: NSMenuItem!
     var terminalSubmenu = NSMenu()
     var statusItem: NSMenuItem!
     var connectItem: NSMenuItem!
@@ -365,14 +367,17 @@ final class KVPN: NSObject, NSApplicationDelegate, NSMenuDelegate {
         forget.target = self; menu.addItem(forget)
         let forgetSeoul = NSMenuItem(title: "저장된 서울 계정 삭제…", action: #selector(forgetSeoulAccount), keyEquivalent: "")
         forgetSeoul.target = self; menu.addItem(forgetSeoul); menu.addItem(.separator())
-        let terminalItem = NSMenuItem(title: "터미널 앱", action: nil, keyEquivalent: "")
+        terminalMenuItem = NSMenuItem(title: "터미널 앱", action: nil, keyEquivalent: "")
         terminalSubmenu.autoenablesItems = false
         terminalSubmenu.delegate = self
-        terminalItem.submenu = terminalSubmenu
-        menu.addItem(terminalItem); menu.addItem(.separator())
+        terminalMenuItem.submenu = terminalSubmenu
+        menu.addItem(terminalMenuItem)
+        terminalSeparator = .separator()
+        menu.addItem(terminalSeparator)
         let quit = NSMenuItem(title: "KVPN 종료", action: #selector(quitApp), keyEquivalent: "q")
         quit.target = self; menu.addItem(quit)
         menu.autoenablesItems = false
+        menu.delegate = self
         rebuildTerminalMenu()
         item.menu = menu
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.checkExternal() }
@@ -431,11 +436,15 @@ final class KVPN: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func forgetSeoulAccount() { forgetAccount(seoul: true) }
 
     func menuWillOpen(_ menu: NSMenu) {
-        if menu == terminalSubmenu { rebuildTerminalMenu() }
+        if menu == self.menu || menu == terminalSubmenu { rebuildTerminalMenu() }
     }
 
     func rebuildTerminalMenu() {
+        let installed = TerminalApp.allCases.filter { $0.isInstalled }
+        terminalMenuItem.isHidden = installed.count <= 1
+        terminalSeparator.isHidden = installed.count <= 1
         terminalSubmenu.removeAllItems()
+        guard installed.count > 1 else { return }
         let pref = savedTerminalPreference()
         let detected = TerminalApp.autoDetect()
         let autoItem = NSMenuItem(title: "자동 (\(detected.displayName))", action: #selector(selectTerminal(_:)), keyEquivalent: "")
@@ -444,14 +453,11 @@ final class KVPN: NSObject, NSApplicationDelegate, NSMenuDelegate {
         autoItem.state = (pref == "auto" || TerminalApp(rawValue: pref)?.isInstalled != true) ? .on : .off
         terminalSubmenu.addItem(autoItem)
         terminalSubmenu.addItem(.separator())
-        for term in TerminalApp.allCases {
-            let installed = term.isInstalled
-            let title = installed ? term.displayName : "\(term.displayName) (미설치)"
-            let mi = NSMenuItem(title: title, action: #selector(selectTerminal(_:)), keyEquivalent: "")
+        for term in installed {
+            let mi = NSMenuItem(title: term.displayName, action: #selector(selectTerminal(_:)), keyEquivalent: "")
             mi.target = self
             mi.representedObject = term.rawValue
-            mi.isEnabled = installed
-            mi.state = (pref == term.rawValue && installed) ? .on : .off
+            mi.state = (pref == term.rawValue) ? .on : .off
             terminalSubmenu.addItem(mi)
         }
     }
