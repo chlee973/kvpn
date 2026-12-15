@@ -325,7 +325,9 @@ final class KVPN: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSMenuItem!
     var connectItem: NSMenuItem!
     var stopItem: NSMenuItem!
+    var stopExternalItem: NSMenuItem!
     var seoulItem: NSMenuItem!
+    var stoppingExternal = false
     var profile: VPNProfile = .kvpn
     var openconnectPath: String?
     var state = "연결 안 됨"
@@ -361,6 +363,8 @@ final class KVPN: NSObject, NSApplicationDelegate, NSMenuDelegate {
         seoulItem.target = self; menu.addItem(seoulItem)
         stopItem = NSMenuItem(title: "연결 해제", action: #selector(disconnectVPN), keyEquivalent: "")
         stopItem.target = self; menu.addItem(stopItem)
+        stopExternalItem = NSMenuItem(title: "외부 OpenConnect 종료", action: #selector(stopExternalOpenConnect), keyEquivalent: "")
+        stopExternalItem.target = self; stopExternalItem.isHidden = true; menu.addItem(stopExternalItem)
         let logs = NSMenuItem(title: "상태 및 로그 보기", action: #selector(showLogs), keyEquivalent: "")
         logs.target = self; menu.addItem(logs); menu.addItem(.separator())
         let forget = NSMenuItem(title: "저장된 대전 계정 삭제…", action: #selector(forgetDaejeon), keyEquivalent: "")
@@ -411,16 +415,18 @@ final class KVPN: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func refresh() {
         statusItem.title = active ? profile.label + " — " + state : state
-        connectItem.isEnabled = !active && !external
-        seoulItem.isEnabled = !active && !external
+        connectItem.isEnabled = !active && !external && !stoppingExternal
+        seoulItem.isEnabled = !active && !external && !stoppingExternal
         stopItem.isEnabled = active && !stopping
+        stopExternalItem.isHidden = active || !external
+        stopExternalItem.isEnabled = !active && external && !stoppingExternal
         item.button?.title = state == "연결됨" ? "KVPN ●" : (active ? "KVPN …" : "KVPN")
         item.button?.toolTip = statusItem.title
         publishLogs()
     }
 
     func checkExternal() {
-        guard !active else { return }
+        guard !active, !stoppingExternal else { return }
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
         p.arguments = ["-x", "openconnect"]
         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
@@ -619,6 +625,58 @@ final class KVPN: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if channel >= 0 { writeFD(channel, "STOP\n"); return }
         if let p = authProcess, p.isRunning { p.terminate() }
         ended("연결을 취소했습니다.")
+    }
+
+    @objc func stopExternalOpenConnect() {
+        guard !active, external, !stoppingExternal else { return }
+        stoppingExternal = true
+        state = "외부 OpenConnect 종료 중"
+        append("외부 OpenConnect 종료를 요청합니다.\n")
+        refresh()
+        runStopExternal(touchID: canUseSudoTouchID())
+    }
+
+    func runStopExternal(touchID: Bool) {
+        let p = Process()
+        if touchID {
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            p.arguments = ["-k", "-S", "--", "/usr/bin/pkill", "-INT", "-x", "openconnect"]
+        } else {
+            let script = "do shell script \"/usr/bin/pkill -INT -x openconnect\" with administrator privileges"
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", script]
+        }
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        p.terminationHandler = { proc in
+            DispatchQueue.main.async {
+                if touchID && proc.terminationStatus != 0 {
+                    self.runStopExternal(touchID: false)
+                    return
+                }
+                self.stoppingExternal = false
+                if proc.terminationStatus == 0 {
+                    self.append("외부 OpenConnect에 종료 신호를 보냈습니다.\n")
+                } else {
+                    self.append("외부 OpenConnect 종료가 취소되었거나 실패했습니다.\n")
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    self.checkExternal()
+                }
+            }
+        }
+        do {
+            try p.run()
+        } catch {
+            if touchID {
+                runStopExternal(touchID: false)
+            } else {
+                stoppingExternal = false
+                append("외부 OpenConnect 종료 창을 실행하지 못했습니다.\n")
+                checkExternal()
+            }
+        }
     }
 
     func ended(_ message: String) {
