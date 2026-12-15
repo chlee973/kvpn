@@ -279,6 +279,33 @@ func runTunnelHelper(socketPath: String, profile: VPNProfile, openconnectPath: S
     input.fileHandleForWriting.write(Data((cookie + "\n").utf8))
     try? input.fileHandleForWriting.close()
 
+    let stopLock = NSLock()
+    var stopInitiated = false
+    let stopChild: () -> Void = {
+        stopLock.lock()
+        let shouldStop = !stopInitiated
+        stopInitiated = true
+        stopLock.unlock()
+        guard shouldStop, proc.isRunning else { return }
+        let pid = proc.processIdentifier
+        kill(pid, SIGINT)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+            if proc.isRunning { kill(pid, SIGTERM) }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 8) {
+            if proc.isRunning { kill(pid, SIGKILL) }
+        }
+    }
+
+    var signalSources = [DispatchSourceSignal]()
+    for sig in [SIGTERM, SIGINT, SIGHUP] {
+        signal(sig, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: sig, queue: DispatchQueue.global())
+        src.setEventHandler(handler: stopChild)
+        src.resume()
+        signalSources.append(src)
+    }
+
     let outputDone = DispatchGroup()
     outputDone.enter()
     DispatchQueue.global().async {
@@ -290,17 +317,18 @@ func runTunnelHelper(socketPath: String, profile: VPNProfile, openconnectPath: S
             let sent = writeFD(fd, clean + "\n")
             writer.unlock()
             if !sent {
-                if proc.isRunning { proc.interrupt() }
+                stopChild()
                 return
             }
         }
     }
     DispatchQueue.global().async {
-        _ = readLineFD(fd, limit: 32) // STOP, invalid control message, or EOF stops child cleanly.
-        if proc.isRunning { proc.interrupt() }
+        _ = readLineFD(fd, limit: 32) // STOP, invalid control message, or EOF (including GUI crash/kill -9) stops child cleanly.
+        stopChild()
     }
 
     proc.waitUntilExit()
+    signalSources.forEach { $0.cancel() }
     try? output.fileHandleForWriting.close()
     _ = outputDone.wait(timeout: .now() + 3)
     writer.lock()
@@ -829,6 +857,10 @@ if cliArgs.contains("--self-test") {
 
 let app = NSApplication.shared
 let delegate = KVPN()
+signal(SIGTERM, SIG_IGN)
+let guiTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+guiTermSource.setEventHandler { delegate.quitApp() }
+guiTermSource.resume()
 app.setActivationPolicy(.accessory)
 app.delegate = delegate
 app.run()
