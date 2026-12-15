@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>KVPN</string>
+	<key>CFBundleExecutable</key>
+	<string>KVPN</string>
+	<key>CFBundleIconFile</key>
+	<string>KVPNFullBleed.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>kr.ac.kaist.kvpn</string>
+	<key>CFBundleName</key>
+	<string>KVPN</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>2.0.0</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>KVPN commands</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>kaist-vpn</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>KAIST VPN 인증 및 로그 확인에 필요한 터미널 창을 열고 닫습니다.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>

@@ -1,0 +1,613 @@
+import AppKit
+import Foundation
+import Darwin
+
+signal(SIGPIPE, SIG_IGN)
+
+func socketAddress(_ path: String) -> sockaddr_un {
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    let bytes = Array(path.utf8CString)
+    precondition(bytes.count <= MemoryLayout.size(ofValue: address.sun_path))
+    withUnsafeMutableBytes(of: &address.sun_path) { dst in
+        bytes.withUnsafeBytes { src in dst.copyBytes(from: src) }
+    }
+    return address
+}
+
+func addressCall(_ fd: Int32, _ path: String, bindSocket: Bool) -> Int32 {
+    var addr = socketAddress(path)
+    return withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bindSocket ? Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                       : Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+    }
+}
+
+func readLineFD(_ fd: Int32, limit: Int = 16384) -> String? {
+    var bytes = [UInt8]()
+    while bytes.count < limit {
+        var byte: UInt8 = 0
+        let n = Darwin.read(fd, &byte, 1)
+        if n < 0 && errno == EINTR { continue }
+        guard n == 1 else { return nil }
+        if byte == 10 { return String(bytes: bytes, encoding: .utf8) }
+        bytes.append(byte)
+    }
+    return nil
+}
+
+@discardableResult func writeFD(_ fd: Int32, _ text: String) -> Bool {
+    let data = Array(text.utf8)
+    return data.withUnsafeBytes { bytes in
+        var sent = 0
+        while sent < bytes.count {
+            let n = Darwin.write(fd, bytes.baseAddress!.advanced(by: sent), bytes.count - sent)
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { return false }
+            sent += n
+        }
+        return true
+    }
+}
+
+func shellQuote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+func appleQuote(_ s: String) -> String {
+    "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+}
+
+func cookieValid(_ value: String) -> Bool {
+    guard value.hasPrefix("DSID="), value.count > 5, value.utf8.count <= 4096 else { return false }
+    return value.dropFirst(5).utf8.allSatisfy {
+        (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [43, 47, 61, 45, 95].contains($0)
+    }
+}
+
+func socketPathValid(_ path: String) -> Bool {
+    path.range(of: #"^/tmp/kaist-vpn\.[A-Za-z0-9]{6}/session\.sock$"#, options: .regularExpression) != nil
+}
+
+func findOpenConnect() -> String? {
+    let fm = FileManager.default
+    var candidates = [
+        "/opt/homebrew/bin/openconnect",
+        "/usr/local/bin/openconnect"
+    ]
+    if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+        for dir in pathEnv.split(separator: ":") where !dir.isEmpty {
+            let candidate = String(dir) + "/openconnect"
+            if !candidates.contains(candidate) { candidates.append(candidate) }
+        }
+    }
+    for path in candidates {
+        if fm.isExecutableFile(atPath: path) { return path }
+    }
+    return nil
+}
+
+func findPython() -> String {
+    let fm = FileManager.default
+    for path in ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"] {
+        if fm.isExecutableFile(atPath: path) { return path }
+    }
+    return "/usr/bin/python3"
+}
+
+func findGhostty() -> String? {
+    if ProcessInfo.processInfo.environment["KVPN_TERMINAL"]?.lowercased() == "terminal" {
+        return nil
+    }
+    let fm = FileManager.default
+    let candidates = [
+        "/Applications/Ghostty.app",
+        NSHomeDirectory() + "/Applications/Ghostty.app"
+    ]
+    for path in candidates {
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+            return path
+        }
+    }
+    return nil
+}
+
+// MARK: - Built-in Privileged Tunnel Helper
+
+func failHelper(_ message: String) -> Never {
+    fputs(message + "\n", stderr)
+    exit(1)
+}
+
+func safeRootDir(_ path: String) -> Bool {
+    var s = stat()
+    guard lstat(path, &s) == 0, s.st_uid == 0, s.st_mode & 0o022 == 0 else { return false }
+    return (s.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR)
+}
+
+func runTunnelHelper(socketPath: String, profile: VPNProfile, openconnectPath: String) -> Never {
+    guard geteuid() == 0, socketPathValid(socketPath), openconnectPath.hasPrefix("/"),
+          FileManager.default.isExecutableFile(atPath: openconnectPath) else {
+        failHelper("KVPN: invalid tunnel helper request.")
+    }
+
+    let parent = (socketPath as NSString).deletingLastPathComponent
+    var parentStat = stat()
+    var sockStat = stat()
+    guard lstat(parent, &parentStat) == 0,
+          (parentStat.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+          (parentStat.st_mode & 0o077) == 0,
+          parentStat.st_uid != 0,
+          lstat(socketPath, &sockStat) == 0,
+          (sockStat.st_mode & mode_t(S_IFMT)) == mode_t(S_IFSOCK),
+          (sockStat.st_mode & 0o077) == 0,
+          sockStat.st_uid == parentStat.st_uid else {
+        failHelper("KVPN: invalid socket ownership or permissions.")
+    }
+    let expectedOwner = parentStat.st_uid
+
+    let stateDir = "/var/run/kaist-kvpn"
+    if mkdir(stateDir, 0o700) != 0 && errno != EEXIST {
+        failHelper("KVPN: cannot create runtime directory.")
+    }
+    guard safeRootDir(stateDir) else {
+        failHelper("KVPN: unsafe runtime directory.")
+    }
+    let lockFD = open(stateDir + "/tunnel.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
+        failHelper("KVPN: another managed tunnel is running.")
+    }
+
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { failHelper("KVPN: socket failed.") }
+    _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+    guard addressCall(fd, socketPath, bindSocket: false) == 0 else {
+        failHelper("KVPN: client unavailable.")
+    }
+    var uid: uid_t = 0
+    var gid: gid_t = 0
+    guard getpeereid(fd, &uid, &gid) == 0, uid == expectedOwner else {
+        failHelper("KVPN: incorrect client identity.")
+    }
+
+    var timeout = timeval(tv_sec: 30, tv_usec: 0)
+    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+    guard let cookie = readLineFD(fd, limit: 4097), cookieValid(cookie) else {
+        failHelper("KVPN: invalid or missing session.")
+    }
+    timeout.tv_sec = 0
+    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: openconnectPath)
+    proc.arguments = ["--protocol=nc", "--cookie-on-stdin", "--non-inter", profile.url]
+    proc.currentDirectoryURL = URL(fileURLWithPath: "/var/empty")
+    proc.environment = [
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": "/var/empty",
+        "LANG": "en_US.UTF-8"
+    ]
+
+    let input = Pipe()
+    let output = Pipe()
+    proc.standardInput = input
+    proc.standardOutput = output
+    proc.standardError = output
+    let writer = NSLock()
+    do {
+        try proc.run()
+    } catch {
+        failHelper("KVPN: cannot launch openconnect.")
+    }
+    input.fileHandleForWriting.write(Data((cookie + "\n").utf8))
+    try? input.fileHandleForWriting.close()
+
+    let outputDone = DispatchGroup()
+    outputDone.enter()
+    DispatchQueue.global().async {
+        defer { outputDone.leave() }
+        let secret = String(cookie.dropFirst(5))
+        while let line = readLineFD(output.fileHandleForReading.fileDescriptor, limit: 65536) {
+            let clean = line.replacingOccurrences(of: secret, with: "[redacted]")
+            writer.lock()
+            let sent = writeFD(fd, clean + "\n")
+            writer.unlock()
+            if !sent {
+                if proc.isRunning { proc.interrupt() }
+                return
+            }
+        }
+    }
+    DispatchQueue.global().async {
+        _ = readLineFD(fd, limit: 32) // STOP, invalid control message, or EOF stops child cleanly.
+        if proc.isRunning { proc.interrupt() }
+    }
+
+    proc.waitUntilExit()
+    try? output.fileHandleForWriting.close()
+    _ = outputDone.wait(timeout: .now() + 3)
+    writer.lock()
+    writeFD(fd, "KVPN_EXIT:\(proc.terminationStatus)\n")
+    writer.unlock()
+    shutdown(fd, SHUT_RDWR)
+    close(fd)
+    close(lockFD)
+    exit(proc.terminationStatus)
+}
+
+// MARK: - Menu Bar Application
+
+final class KVPN: NSObject, NSApplicationDelegate {
+    var ready = false
+    var pendingURLs = [URL]()
+    var item: NSStatusItem!
+    var menu = NSMenu()
+    var statusItem: NSMenuItem!
+    var connectItem: NSMenuItem!
+    var stopItem: NSMenuItem!
+    var seoulItem: NSMenuItem!
+    var profile: VPNProfile = .kvpn
+    var openconnectPath: String?
+    var state = "연결 안 됨"
+    var active = false
+    var stopping = false
+    var quitting = false
+    var external = false
+    var generation = UUID()
+    var loginProcess: Process?
+    var authProcess: Process?
+    var listener: Int32 = -1
+    var channel: Int32 = -1
+    var directory: String?
+    var logText = "KVPN 준비됨. 연결 버튼으로 학교 로그인을 시작하세요.\n"
+    var logDirectory: String?
+    var logViewer: Process?
+    var timer: Timer?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.title = "KVPN"
+        if let url = Bundle.main.url(forResource: "KVPNLogo", withExtension: "png"), let logo = NSImage(contentsOf: url) {
+            logo.size = NSSize(width: 22, height: 22)
+            logo.isTemplate = false
+            item.button?.image = logo
+            item.button?.imagePosition = .imageLeading
+        }
+        statusItem = NSMenuItem(title: state, action: nil, keyEquivalent: "")
+        menu.addItem(statusItem); menu.addItem(.separator())
+        connectItem = NSMenuItem(title: "대전 VPN 연결", action: #selector(connectVPN), keyEquivalent: "")
+        connectItem.target = self; menu.addItem(connectItem)
+        seoulItem = NSMenuItem(title: "서울 VPN 연결", action: #selector(connectSeoul), keyEquivalent: "")
+        seoulItem.target = self; menu.addItem(seoulItem)
+        stopItem = NSMenuItem(title: "연결 해제", action: #selector(disconnectVPN), keyEquivalent: "")
+        stopItem.target = self; menu.addItem(stopItem)
+        let logs = NSMenuItem(title: "상태 및 로그 보기", action: #selector(showLogs), keyEquivalent: "")
+        logs.target = self; menu.addItem(logs); menu.addItem(.separator())
+        let forget = NSMenuItem(title: "저장된 대전 계정 삭제…", action: #selector(forgetDaejeon), keyEquivalent: "")
+        forget.target = self; menu.addItem(forget)
+        let forgetSeoul = NSMenuItem(title: "저장된 서울 계정 삭제…", action: #selector(forgetSeoulAccount), keyEquivalent: "")
+        forgetSeoul.target = self; menu.addItem(forgetSeoul); menu.addItem(.separator())
+        let quit = NSMenuItem(title: "KVPN 종료", action: #selector(quitApp), keyEquivalent: "q")
+        quit.target = self; menu.addItem(quit)
+        menu.autoenablesItems = false
+        item.menu = menu
+        timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.checkExternal() }
+        checkExternal(); refresh()
+        ready = true
+        let queued = pendingURLs; pendingURLs.removeAll()
+        if !queued.isEmpty { application(NSApp, open: queued) }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showLogs(); return true
+    }
+
+    func application(_ app: NSApplication, open urls: [URL]) {
+        guard ready else { pendingURLs.append(contentsOf: urls); return }
+        for url in urls where url.scheme == "kaist-vpn" {
+            switch url.host {
+            case "connect": connectVPN()
+            case "connect-seoul": connectSeoul()
+            case "disconnect": disconnectVPN()
+            default: showLogs()
+            }
+        }
+    }
+
+    func append(_ text: String) {
+        logText += text
+        if logText.count > 60000 { logText = String(logText.suffix(50000)) }
+        publishLogs()
+    }
+
+    func refresh() {
+        statusItem.title = active ? profile.label + " — " + state : state
+        connectItem.isEnabled = !active && !external
+        seoulItem.isEnabled = !active && !external
+        stopItem.isEnabled = active && !stopping
+        item.button?.title = state == "연결됨" ? "KVPN ●" : (active ? "KVPN …" : "KVPN")
+        item.button?.toolTip = statusItem.title
+        publishLogs()
+    }
+
+    func checkExternal() {
+        guard !active else { return }
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-x", "openconnect"]
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        do { try p.run(); p.waitUntilExit(); external = p.terminationStatus == 0 } catch { external = false }
+        if external { state = "외부 OpenConnect 실행 중" }
+        else if state == "외부 OpenConnect 실행 중" { state = "연결 안 됨" }
+        refresh()
+    }
+
+    @objc func connectVPN() { beginConnection() }
+    @objc func connectSeoul() { beginConnection(selected: .kvpns) }
+    @objc func forgetDaejeon() { forgetAccount(seoul: false) }
+    @objc func forgetSeoulAccount() { forgetAccount(seoul: true) }
+
+    func forgetAccount(seoul: Bool) {
+        guard !active else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: findPython())
+        p.arguments = ["-I", "-B", Bundle.main.resourceURL!.appendingPathComponent("terminal-auth/terminal_login.py").path, "--forget"]
+        if seoul { p.arguments?.append("--seoul") }
+        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { append("계정 삭제 창을 열지 못했습니다.\n") }
+    }
+
+    func beginConnection(selected: VPNProfile = .kvpn) {
+        checkExternal()
+        guard !active, !external else { showLogs(); return }
+        guard let oc = findOpenConnect() else {
+            append("OpenConnect가 설치되어 있지 않습니다. 터미널에서 'brew install openconnect'를 실행해 주세요.\n")
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "OpenConnect가 설치되어 있지 않습니다."
+            alert.informativeText = "KVPN을 사용하려면 Homebrew로 OpenConnect를 설치해야 합니다.\n\n터미널에서 아래 명령어를 실행한 뒤 다시 연결해 주세요:\nbrew install openconnect"
+            alert.alertStyle = .warning
+            alert.runModal()
+            return
+        }
+        openconnectPath = oc
+        profile = selected
+        active = true; stopping = false; generation = UUID()
+        let run = generation
+        let terminalName = findGhostty() != nil ? "Ghostty" : "Terminal"
+        state = "학교 로그인 중"
+        append("\n\(profile.label) (\(profile.host)) 학교 로그인 시작. 인증은 \(terminalName) 창에서 진행합니다.\n")
+        refresh()
+
+        let p = Process(); let out = Pipe(); let err = Pipe()
+        p.executableURL = URL(fileURLWithPath: findPython())
+        p.arguments = ["-I", "-B", Bundle.main.resourceURL!.appendingPathComponent("terminal-auth/terminal_login.py").path]
+        if profile == .kvpns { p.arguments?.append("--seoul") }
+        p.standardOutput = out; p.standardError = err
+        err.fileHandleForReading.readabilityHandler = { h in
+            let data = h.availableData
+            if data.isEmpty { h.readabilityHandler = nil; return }
+        }
+        loginProcess = p
+        do { try p.run() } catch { ended("로그인 창을 실행하지 못했습니다."); return }
+        DispatchQueue.global().async {
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            DispatchQueue.main.async {
+                guard self.generation == run else { return }
+                self.loginProcess = nil
+                guard !self.stopping, p.terminationStatus == 0,
+                      let value = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .newlines),
+                      cookieValid(value)
+                else { self.ended("로그인이 취소되었거나 완료되지 않았습니다."); return }
+                self.startTunnel(value, run: run)
+            }
+        }
+    }
+
+    func startTunnel(_ cookie: String, run: UUID) {
+        var template = Array("/tmp/kaist-vpn.XXXXXX".utf8CString)
+        guard let ptr = mkdtemp(&template) else { ended("임시 연결 채널을 만들 수 없습니다."); return }
+        let dir = String(cString: ptr); directory = dir
+        let path = dir + "/session.sock"
+        listener = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard listener >= 0, addressCall(listener, path, bindSocket: true) == 0, listen(listener, 1) == 0 else {
+            ended("로컬 연결 채널을 열 수 없습니다."); return
+        }
+        chmod(path, 0o600)
+        let server = listener
+        authorizeTunnel(path: path, run: run, touchID: true)
+        DispatchQueue.global().async {
+            let fd = accept(server, nil, nil)
+            guard fd >= 0 else { return }
+            var uid: uid_t = 999; var gid: gid_t = 999
+            guard getpeereid(fd, &uid, &gid) == 0, uid == 0 else { close(fd); return }
+            var allowed = false
+            DispatchQueue.main.sync {
+                if self.generation == run && !self.stopping && self.active {
+                    self.channel = fd; allowed = true; self.state = "VPN 연결 중"; self.refresh()
+                }
+            }
+            guard allowed else { shutdown(fd, SHUT_RDWR); close(fd); return }
+            writeFD(fd, cookie + "\n")
+            while let line = readLineFD(fd) {
+                DispatchQueue.main.async {
+                    guard self.generation == run, self.active else { return }
+                    if line.hasPrefix("KVPN_EXIT:") { return }
+                    self.append(line + "\n")
+                    if !self.stopping && (line.contains("ESP session established") || line.contains("Connected as ") || (line.hasPrefix("Configured as ") && line.contains("SSL connected"))) {
+                        self.state = "연결됨"; self.refresh()
+                    }
+                }
+            }
+        }
+    }
+
+    func authorizeTunnel(path: String, run: UUID, touchID: Bool) {
+        guard generation == run, active, !stopping else { return }
+        guard let helperExec = Bundle.main.executableURL?.path, let oc = openconnectPath else {
+            ended("실행 경로를 확인할 수 없습니다."); return
+        }
+        state = touchID ? "Touch ID 인증 중" : "관리자 인증 및 VPN 연결 중"; refresh()
+        append(touchID ? "Touch ID로 VPN 연결을 승인해주세요.\n" : "macOS 관리자 인증창에서 VPN 연결을 허용해주세요.\n")
+        // The AppleScript contains executable/socket paths only, never credentials.
+        let command = [helperExec, "--tunnel-helper", path, profile.rawValue, oc].map(shellQuote).joined(separator: " ")
+        let script = "with timeout of 86400 seconds\ndo shell script " + appleQuote(command) + " with administrator privileges\nend timeout"
+        let auth = Process()
+        if touchID {
+            auth.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+            auth.arguments = ["-k", "-S", "--", helperExec, "--tunnel-helper", path, profile.rawValue, oc]
+        } else {
+            auth.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            auth.arguments = ["-e", script]
+        }
+        auth.standardInput = FileHandle.nullDevice
+        auth.standardOutput = FileHandle.nullDevice; auth.standardError = FileHandle.nullDevice
+        authProcess = auth
+        auth.terminationHandler = { p in
+            DispatchQueue.main.async {
+                guard self.generation == run else { return }
+                self.authProcess = nil
+                if self.active {
+                    if touchID && p.terminationStatus != 0 && self.channel < 0 && !self.stopping {
+                        self.append("Touch ID로 승인되지 않아 macOS 관리자 암호창으로 전환합니다.\n")
+                        self.authorizeTunnel(path: path, run: run, touchID: false)
+                        return
+                    }
+                    self.ended(p.terminationStatus == 0 ? "VPN 종료 완료." : "관리자 인증 취소 또는 VPN 종료. 로그를 확인하세요.")
+                }
+            }
+        }
+        do { try auth.run() } catch {
+            authProcess = nil
+            if touchID { authorizeTunnel(path: path, run: run, touchID: false) }
+            else { ended("관리자 인증창을 실행할 수 없습니다.") }
+        }
+    }
+
+    @objc func disconnectVPN() {
+        guard active, !stopping else { return }
+        stopping = true; state = "연결 해제 중"; refresh()
+        if let p = loginProcess, p.isRunning { p.terminate(); return }
+        if channel >= 0 { writeFD(channel, "STOP\n"); return }
+        if let p = authProcess, p.isRunning { p.terminate() }
+        ended("연결을 취소했습니다.")
+    }
+
+    func ended(_ message: String) {
+        append(message + "\n")
+        if channel >= 0 { shutdown(channel, SHUT_RDWR); close(channel); channel = -1 }
+        if listener >= 0 { shutdown(listener, SHUT_RDWR); close(listener); listener = -1 }
+        if let dir = directory { try? FileManager.default.removeItem(atPath: dir); directory = nil }
+        generation = UUID(); active = false; stopping = false; state = "연결 안 됨"; refresh()
+        if quitting { NSApp.terminate(nil) }
+    }
+
+    func publishLogs() {
+        guard let dir = logDirectory else { return }
+        let file = URL(fileURLWithPath: dir).appendingPathComponent("snapshot.json")
+        let snapshot: [String: Any] = ["status": active ? profile.label + " — " + state : state,
+                                       "text": logText, "pid": Int(getpid())]
+        if let data = try? JSONSerialization.data(withJSONObject: snapshot) {
+            do {
+                try data.write(to: file, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            } catch { NSLog("KVPN: cannot publish log snapshot") }
+        }
+    }
+
+    @objc func showLogs() {
+        if let existing = logViewer, existing.isRunning { return }
+        if logDirectory == nil {
+            var template = Array("/tmp/kvpn-logs.XXXXXX".utf8CString)
+            guard let ptr = mkdtemp(&template) else { return }
+            logDirectory = String(cString: ptr)
+        }
+        publishLogs()
+        let viewerScript = Bundle.main.resourceURL!.appendingPathComponent("terminal-auth/log_viewer.py").path
+        let snapshotPath = logDirectory! + "/snapshot.json"
+        let pythonExec = findPython()
+
+        if let ghostty = findGhostty() {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            p.arguments = ["-W", "-n", "-a", ghostty, "--args",
+                           "--title=KVPN · 상태 및 로그", "--window-width=110", "--window-height=34",
+                           "--font-size=16", "--window-padding-x=24", "--window-padding-y=20",
+                           "--window-save-state=never", "--quit-after-last-window-closed=true",
+                           "--wait-after-command=false", "--abnormal-command-exit-runtime=0",
+                           "-e", pythonExec, "-I", "-B", viewerScript, snapshotPath]
+            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+            logViewer = p
+            do { try p.run() } catch {
+                let alert = NSAlert(); alert.messageText = "Ghostty 로그 창을 열지 못했습니다."
+                alert.runModal()
+            }
+        } else {
+            let cmd = "exec " + [pythonExec, "-I", "-B", viewerScript, snapshotPath].map(shellQuote).joined(separator: " ")
+            let script = "tell application \"Terminal\"\ndo script " + appleQuote(cmd) + "\nactivate\nend tell"
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", script]
+            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+            do { try p.run() } catch {
+                let alert = NSAlert(); alert.messageText = "Terminal 로그 창을 열지 못했습니다."
+                alert.runModal()
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let dir = logDirectory { try? FileManager.default.removeItem(atPath: dir) }
+    }
+
+    @objc func quitApp() {
+        quitting = true
+        if active { disconnectVPN() } else { NSApp.terminate(nil) }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if active { quitting = true; disconnectVPN(); return .terminateCancel }
+        return .terminateNow
+    }
+}
+
+// MARK: - Entry Point
+
+let cliArgs = Array(CommandLine.arguments.dropFirst())
+if cliArgs.count == 4 && cliArgs[0] == "--tunnel-helper",
+   let profile = VPNProfile(rawValue: cliArgs[2]) {
+    runTunnelHelper(socketPath: cliArgs[1], profile: profile, openconnectPath: cliArgs[3])
+}
+
+guard geteuid() != 0 else { exit(2) }
+
+if cliArgs.contains("--self-test") {
+    precondition(cookieValid("DSID=abc123_-/+="))
+    for bad in ["DSID=", "DSID=abc;evil", "DSID=x\n", "DSID=x\r", "DSID=$(id)", "DSID=" + String(repeating: "x", count: 4097)] {
+        precondition(!cookieValid(bad))
+    }
+    precondition(socketPathValid("/tmp/kaist-vpn.Abc123/session.sock"))
+    for bad in ["/etc/passwd", "/tmp/kaist-vpn.Abc123/../session.sock", "/tmp/kaist-vpn.x/session.sock"] {
+        precondition(!socketPathValid(bad))
+    }
+    precondition(VPNProfile(rawValue: "evil.example") == nil)
+    precondition(VPNProfile.kvpn.url == "https://kvpn.kaist.ac.kr")
+    precondition(VPNProfile.kvpns.url == "https://kvpns.kaist.ac.kr")
+    let pair = UnsafeMutablePointer<Int32>.allocate(capacity: 2)
+    precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0)
+    precondition(writeFD(pair[0], "DSID=test-only\n"))
+    precondition(readLineFD(pair[1]) == "DSID=test-only")
+    shutdown(pair[0], SHUT_RDWR)
+    precondition(readLineFD(pair[1]) == nil)
+    close(pair[0]); close(pair[1]); pair.deallocate()
+    precondition(shellQuote("a'b") == "'a'\\''b'")
+    print("Self-test passed (openconnect: \(findOpenConnect() ?? "not found"), terminal: \(findGhostty() != nil ? "Ghostty" : "Terminal.app")).")
+    exit(0)
+}
+
+let app = NSApplication.shared
+let delegate = KVPN()
+app.setActivationPolicy(.accessory)
+app.delegate = delegate
+app.run()
