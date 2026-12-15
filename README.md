@@ -22,7 +22,7 @@ brew install --cask chlee973/tap/kvpn
 
 - `KVPN.app`을 실행하면 상단 메뉴 막대에 `KVPN` 아이콘이 나타납니다.
 - 메뉴 막대의 `KVPN`을 클릭해 **대전 VPN 연결** 또는 **서울 VPN 연결**을 선택하세요.
-- Ghostty가 설치되어 있으면 Ghostty 창에서, 없으면 macOS 기본 **Terminal.app**에서 학교 로그인 및 2차 인증을 진행합니다.
+- 메뉴 막대의 **터미널 앱** 메뉴에서 사용할 터미널을 선택할 수 있습니다 (`자동`, `Ghostty`, `iTerm2`, `WezTerm`, `Kitty`, `Alacritty`, `Terminal`).
 - 인증 후 Touch ID 또는 macOS 관리자 암호 창에서 VPN 연결을 승인합니다.
 
 ## URL 스킴 (선택)

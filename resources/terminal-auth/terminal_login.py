@@ -29,13 +29,36 @@ def valid_cookie(s):
     return isinstance(s, str) and re.fullmatch(r'DSID=[A-Za-z0-9+/=_-]{1,4091}', s) is not None
 
 
-def find_ghostty():
-    if os.environ.get('KVPN_TERMINAL', '').lower() == 'terminal':
-        return None
-    for candidate in (Path('/Applications/Ghostty.app'), Path.home() / 'Applications/Ghostty.app'):
+TERMINAL_BUNDLES = {
+    'ghostty': 'Ghostty.app',
+    'iterm2': 'iTerm.app',
+    'wezterm': 'WezTerm.app',
+    'kitty': 'kitty.app',
+    'alacritty': 'Alacritty.app',
+}
+
+
+def find_app(bundle_name):
+    for root in (Path('/Applications'), Path.home() / 'Applications'):
+        candidate = root / bundle_name
         if candidate.is_dir():
             return str(candidate)
     return None
+
+
+def resolve_terminal():
+    preferred = os.environ.get('KVPN_TERMINAL', '').strip().lower()
+    if preferred == 'terminal':
+        return 'terminal', None
+    if preferred in TERMINAL_BUNDLES:
+        app_path = find_app(TERMINAL_BUNDLES[preferred])
+        if app_path:
+            return preferred, app_path
+    for name in ('ghostty', 'iterm2', 'wezterm', 'kitty', 'alacritty'):
+        app_path = find_app(TERMINAL_BUNDLES[name])
+        if app_path:
+            return name, app_path
+    return 'terminal', None
 
 
 def worker(path, forget=False, seoul=False):
@@ -123,6 +146,7 @@ def worker(path, forget=False, seoul=False):
 def launch(forget=False, seoul=False):
     child_pid = None
     terminal = None
+    applescript_app = None
     terminal_window_id = None
     python_exec = sys.executable or '/usr/bin/python3'
 
@@ -137,33 +161,52 @@ def launch(forget=False, seoul=False):
         os.chmod(path, 0o600)
         server.listen(1)
         server.settimeout(1)
-        ghostty = find_ghostty()
+        term_kind, app_path = resolve_terminal()
+        title = 'KVPN · ' + ('서울' if seoul else '대전') + ' VPN'
+        worker_argv = [python_exec, '-I', '-B', str(Path(__file__).resolve()), '--worker', path]
+        if seoul:
+            worker_argv.append('--seoul')
+        if forget:
+            worker_argv.append('--forget')
         try:
-            if ghostty:
+            if term_kind == 'ghostty':
                 command = [
-                    '/usr/bin/open', '-W', '-n', '-a', ghostty, '--args',
-                    '--title=KVPN · ' + ('서울' if seoul else '대전') + ' VPN',
+                    '/usr/bin/open', '-W', '-n', '-a', app_path, '--args',
+                    '--title=' + title,
                     '--window-width=100', '--window-height=30',
                     '--font-size=16', '--window-padding-x=24', '--window-padding-y=20',
                     '--window-save-state=never', '--quit-after-last-window-closed=true',
                     '--wait-after-command=false', '--abnormal-command-exit-runtime=0',
-                    '-e', python_exec, '-I', '-B', str(Path(__file__).resolve()), '--worker', path,
+                    '-e', *worker_argv,
                 ]
-                if seoul:
-                    command += ['--seoul']
-                if forget:
-                    command += ['--forget']
                 terminal = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            else:
-                worker_cmd = (
-                    'exec ' + shlex.quote(python_exec) + ' -I -B '
-                    + shlex.quote(str(Path(__file__).resolve()))
-                    + ' --worker ' + shlex.quote(path)
+            elif term_kind == 'wezterm':
+                command = [app_path + '/Contents/MacOS/wezterm', 'start', '--always-new-process', '--', *worker_argv]
+                terminal = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif term_kind == 'kitty':
+                command = [app_path + '/Contents/MacOS/kitty', '--title', title, '--', *worker_argv]
+                terminal = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif term_kind == 'alacritty':
+                command = [app_path + '/Contents/MacOS/alacritty', '--title', title, '-e', *worker_argv]
+                terminal = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif term_kind == 'iterm2':
+                applescript_app = 'iTerm'
+                worker_cmd = ' '.join(shlex.quote(arg) for arg in worker_argv)
+                script = (
+                    'tell application "iTerm"\n'
+                    'set authWindow to (create window with default profile command ' + json.dumps(worker_cmd) + ')\n'
+                    'set wid to id of authWindow\n'
+                    'activate\n'
+                    'return wid\n'
+                    'end tell'
                 )
-                if seoul:
-                    worker_cmd += ' --seoul'
-                if forget:
-                    worker_cmd += ' --forget'
+                r = subprocess.run(['/usr/bin/osascript', '-e', script], capture_output=True, text=True, timeout=30)
+                if r.returncode or not r.stdout.strip().isdigit():
+                    raise RuntimeError('iTerm automation failed')
+                terminal_window_id = int(r.stdout.strip())
+            else:
+                applescript_app = 'Terminal'
+                worker_cmd = 'exec ' + ' '.join(shlex.quote(arg) for arg in worker_argv)
                 # do script without a target creates a dedicated window. Never close other windows.
                 script = (
                     'tell application "Terminal"\n'
@@ -188,10 +231,10 @@ def launch(forget=False, seoul=False):
                     if terminal is not None:
                         if terminal.poll() is not None:
                             raise RuntimeError('Login window closed')
-                    elif terminal_window_id is not None:
+                    elif terminal_window_id is not None and applescript_app is not None:
                         check = subprocess.run(
                             ['/usr/bin/osascript', '-e',
-                             'tell application "Terminal" to exists window id %d' % terminal_window_id],
+                             'tell application "%s" to exists window id %d' % (applescript_app, terminal_window_id)],
                             capture_output=True, text=True, timeout=5
                         )
                         if check.stdout.strip() != 'true':
@@ -242,13 +285,22 @@ def launch(forget=False, seoul=False):
                 try:
                     terminal.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    terminal.terminate()  # only the open -W waiter, never other Ghostty windows
-            if terminal_window_id is not None:
-                # The worker uses exec, so closing this dedicated tab cannot kill a VPN tunnel.
+                    terminal.terminate()
+            if terminal_window_id is not None and applescript_app is not None:
+                if applescript_app == 'Terminal':
+                    close_script = (
+                        'tell application "Terminal"\n'
+                        'if exists window id %d then\nclose window id %d saving no\nend if\nend tell'
+                        % (terminal_window_id, terminal_window_id)
+                    )
+                else:
+                    close_script = (
+                        'tell application "iTerm"\n'
+                        'if exists window id %d then\nclose window id %d\nend if\nend tell'
+                        % (terminal_window_id, terminal_window_id)
+                    )
                 subprocess.run(
-                    ['/usr/bin/osascript', '-e',
-                     'tell application "Terminal"\nif exists window id %d then\nclose window id %d saving no\nend if\nend tell'
-                     % (terminal_window_id, terminal_window_id)],
+                    ['/usr/bin/osascript', '-e', close_script],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10
                 )
 

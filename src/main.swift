@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Darwin
+import LocalAuthentication
 
 signal(SIGPIPE, SIG_IGN)
 
@@ -95,22 +96,97 @@ func findPython() -> String {
     return "/usr/bin/python3"
 }
 
-func findGhostty() -> String? {
-    if ProcessInfo.processInfo.environment["KVPN_TERMINAL"]?.lowercased() == "terminal" {
-        return nil
-    }
-    let fm = FileManager.default
-    let candidates = [
-        "/Applications/Ghostty.app",
-        NSHomeDirectory() + "/Applications/Ghostty.app"
-    ]
-    for path in candidates {
-        var isDir: ObjCBool = false
-        if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
-            return path
+enum TerminalApp: String, CaseIterable {
+    case ghostty
+    case iterm2
+    case wezterm
+    case kitty
+    case alacritty
+    case terminal
+
+    var displayName: String {
+        switch self {
+        case .ghostty: return "Ghostty"
+        case .iterm2: return "iTerm2"
+        case .wezterm: return "WezTerm"
+        case .kitty: return "Kitty"
+        case .alacritty: return "Alacritty"
+        case .terminal: return "Terminal"
         }
     }
-    return nil
+
+    var appBundleNames: [String] {
+        switch self {
+        case .ghostty: return ["Ghostty.app"]
+        case .iterm2: return ["iTerm.app"]
+        case .wezterm: return ["WezTerm.app"]
+        case .kitty: return ["kitty.app"]
+        case .alacritty: return ["Alacritty.app"]
+        case .terminal: return []
+        }
+    }
+
+    var installedPath: String? {
+        if self == .terminal { return "/System/Applications/Utilities/Terminal.app" }
+        let fm = FileManager.default
+        let roots = ["/Applications", NSHomeDirectory() + "/Applications"]
+        for root in roots {
+            for bundle in appBundleNames {
+                let path = root + "/" + bundle
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+                    return path
+                }
+            }
+        }
+        return nil
+    }
+
+    var isInstalled: Bool { installedPath != nil }
+
+    static func autoDetect() -> TerminalApp {
+        for app in TerminalApp.allCases where app != .terminal {
+            if app.isInstalled { return app }
+        }
+        return .terminal
+    }
+}
+
+let terminalPrefKey = "preferredTerminal"
+
+func savedTerminalPreference() -> String {
+    UserDefaults.standard.string(forKey: terminalPrefKey) ?? "auto"
+}
+
+func resolveTerminalApp() -> TerminalApp {
+    if let env = ProcessInfo.processInfo.environment["KVPN_TERMINAL"]?.lowercased(),
+       let forced = TerminalApp(rawValue: env), forced.isInstalled {
+        return forced
+    }
+    let pref = savedTerminalPreference()
+    if pref != "auto", let chosen = TerminalApp(rawValue: pref), chosen.isInstalled {
+        return chosen
+    }
+    return TerminalApp.autoDetect()
+}
+
+func sudoPamHasTouchID() -> Bool {
+    for path in ["/etc/pam.d/sudo_local", "/etc/pam.d/sudo"] {
+        guard let content = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+        for rawLine in content.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            if line.contains("pam_tid.so") { return true }
+        }
+    }
+    return false
+}
+
+func canUseSudoTouchID() -> Bool {
+    guard sudoPamHasTouchID() else { return false }
+    let context = LAContext()
+    var error: NSError?
+    return context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
 }
 
 // MARK: - Built-in Privileged Tunnel Helper
@@ -238,11 +314,12 @@ func runTunnelHelper(socketPath: String, profile: VPNProfile, openconnectPath: S
 
 // MARK: - Menu Bar Application
 
-final class KVPN: NSObject, NSApplicationDelegate {
+final class KVPN: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var ready = false
     var pendingURLs = [URL]()
     var item: NSStatusItem!
     var menu = NSMenu()
+    var terminalSubmenu = NSMenu()
     var statusItem: NSMenuItem!
     var connectItem: NSMenuItem!
     var stopItem: NSMenuItem!
@@ -288,9 +365,15 @@ final class KVPN: NSObject, NSApplicationDelegate {
         forget.target = self; menu.addItem(forget)
         let forgetSeoul = NSMenuItem(title: "저장된 서울 계정 삭제…", action: #selector(forgetSeoulAccount), keyEquivalent: "")
         forgetSeoul.target = self; menu.addItem(forgetSeoul); menu.addItem(.separator())
+        let terminalItem = NSMenuItem(title: "터미널 앱", action: nil, keyEquivalent: "")
+        terminalSubmenu.autoenablesItems = false
+        terminalSubmenu.delegate = self
+        terminalItem.submenu = terminalSubmenu
+        menu.addItem(terminalItem); menu.addItem(.separator())
         let quit = NSMenuItem(title: "KVPN 종료", action: #selector(quitApp), keyEquivalent: "q")
         quit.target = self; menu.addItem(quit)
         menu.autoenablesItems = false
+        rebuildTerminalMenu()
         item.menu = menu
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.checkExternal() }
         checkExternal(); refresh()
@@ -347,12 +430,47 @@ final class KVPN: NSObject, NSApplicationDelegate {
     @objc func forgetDaejeon() { forgetAccount(seoul: false) }
     @objc func forgetSeoulAccount() { forgetAccount(seoul: true) }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        if menu == terminalSubmenu { rebuildTerminalMenu() }
+    }
+
+    func rebuildTerminalMenu() {
+        terminalSubmenu.removeAllItems()
+        let pref = savedTerminalPreference()
+        let detected = TerminalApp.autoDetect()
+        let autoItem = NSMenuItem(title: "자동 (\(detected.displayName))", action: #selector(selectTerminal(_:)), keyEquivalent: "")
+        autoItem.target = self
+        autoItem.representedObject = "auto"
+        autoItem.state = (pref == "auto" || TerminalApp(rawValue: pref)?.isInstalled != true) ? .on : .off
+        terminalSubmenu.addItem(autoItem)
+        terminalSubmenu.addItem(.separator())
+        for term in TerminalApp.allCases {
+            let installed = term.isInstalled
+            let title = installed ? term.displayName : "\(term.displayName) (미설치)"
+            let mi = NSMenuItem(title: title, action: #selector(selectTerminal(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = term.rawValue
+            mi.isEnabled = installed
+            mi.state = (pref == term.rawValue && installed) ? .on : .off
+            terminalSubmenu.addItem(mi)
+        }
+    }
+
+    @objc func selectTerminal(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String else { return }
+        UserDefaults.standard.set(value, forKey: terminalPrefKey)
+        rebuildTerminalMenu()
+    }
+
     func forgetAccount(seoul: Bool) {
         guard !active else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: findPython())
         p.arguments = ["-I", "-B", Bundle.main.resourceURL!.appendingPathComponent("terminal-auth/terminal_login.py").path, "--forget"]
         if seoul { p.arguments?.append("--seoul") }
+        var env = ProcessInfo.processInfo.environment
+        env["KVPN_TERMINAL"] = resolveTerminalApp().rawValue
+        p.environment = env
         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { append("계정 삭제 창을 열지 못했습니다.\n") }
     }
@@ -374,15 +492,18 @@ final class KVPN: NSObject, NSApplicationDelegate {
         profile = selected
         active = true; stopping = false; generation = UUID()
         let run = generation
-        let terminalName = findGhostty() != nil ? "Ghostty" : "Terminal"
+        let chosenTerminal = resolveTerminalApp()
         state = "학교 로그인 중"
-        append("\n\(profile.label) (\(profile.host)) 학교 로그인 시작. 인증은 \(terminalName) 창에서 진행합니다.\n")
+        append("\n\(profile.label) (\(profile.host)) 학교 로그인 시작. 인증은 \(chosenTerminal.displayName) 창에서 진행합니다.\n")
         refresh()
 
         let p = Process(); let out = Pipe(); let err = Pipe()
         p.executableURL = URL(fileURLWithPath: findPython())
         p.arguments = ["-I", "-B", Bundle.main.resourceURL!.appendingPathComponent("terminal-auth/terminal_login.py").path]
         if profile == .kvpns { p.arguments?.append("--seoul") }
+        var env = ProcessInfo.processInfo.environment
+        env["KVPN_TERMINAL"] = chosenTerminal.rawValue
+        p.environment = env
         p.standardOutput = out; p.standardError = err
         err.fileHandleForReading.readabilityHandler = { h in
             let data = h.availableData
@@ -416,7 +537,7 @@ final class KVPN: NSObject, NSApplicationDelegate {
         }
         chmod(path, 0o600)
         let server = listener
-        authorizeTunnel(path: path, run: run, touchID: true)
+        authorizeTunnel(path: path, run: run, touchID: canUseSudoTouchID())
         DispatchQueue.global().async {
             let fd = accept(server, nil, nil)
             guard fd >= 0 else { return }
@@ -527,34 +648,70 @@ final class KVPN: NSObject, NSApplicationDelegate {
         let viewerScript = Bundle.main.resourceURL!.appendingPathComponent("terminal-auth/log_viewer.py").path
         let snapshotPath = logDirectory! + "/snapshot.json"
         let pythonExec = findPython()
+        let chosen = resolveTerminalApp()
+        let title = "KVPN · 상태 및 로그"
 
-        if let ghostty = findGhostty() {
+        switch chosen {
+        case .ghostty:
+            guard let appPath = chosen.installedPath else { return }
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            p.arguments = ["-W", "-n", "-a", ghostty, "--args",
-                           "--title=KVPN · 상태 및 로그", "--window-width=110", "--window-height=34",
+            p.arguments = ["-W", "-n", "-a", appPath, "--args",
+                           "--title=\(title)", "--window-width=110", "--window-height=34",
                            "--font-size=16", "--window-padding-x=24", "--window-padding-y=20",
                            "--window-save-state=never", "--quit-after-last-window-closed=true",
                            "--wait-after-command=false", "--abnormal-command-exit-runtime=0",
                            "-e", pythonExec, "-I", "-B", viewerScript, snapshotPath]
             p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
             logViewer = p
-            do { try p.run() } catch {
-                let alert = NSAlert(); alert.messageText = "Ghostty 로그 창을 열지 못했습니다."
-                alert.runModal()
-            }
-        } else {
+            do { try p.run() } catch { showTerminalError(chosen.displayName) }
+        case .wezterm:
+            guard let appPath = chosen.installedPath else { return }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: appPath + "/Contents/MacOS/wezterm")
+            p.arguments = ["start", "--always-new-process", "--", pythonExec, "-I", "-B", viewerScript, snapshotPath]
+            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+            logViewer = p
+            do { try p.run() } catch { showTerminalError(chosen.displayName) }
+        case .kitty:
+            guard let appPath = chosen.installedPath else { return }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: appPath + "/Contents/MacOS/kitty")
+            p.arguments = ["--title", title, "--", pythonExec, "-I", "-B", viewerScript, snapshotPath]
+            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+            logViewer = p
+            do { try p.run() } catch { showTerminalError(chosen.displayName) }
+        case .alacritty:
+            guard let appPath = chosen.installedPath else { return }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: appPath + "/Contents/MacOS/alacritty")
+            p.arguments = ["--title", title, "-e", pythonExec, "-I", "-B", viewerScript, snapshotPath]
+            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+            logViewer = p
+            do { try p.run() } catch { showTerminalError(chosen.displayName) }
+        case .iterm2:
+            let cmd = [pythonExec, "-I", "-B", viewerScript, snapshotPath].map(shellQuote).joined(separator: " ")
+            let script = "tell application \"iTerm\"\ncreate window with default profile command " + appleQuote(cmd) + "\nactivate\nend tell"
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", script]
+            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+            do { try p.run() } catch { showTerminalError(chosen.displayName) }
+        case .terminal:
             let cmd = "exec " + [pythonExec, "-I", "-B", viewerScript, snapshotPath].map(shellQuote).joined(separator: " ")
             let script = "tell application \"Terminal\"\ndo script " + appleQuote(cmd) + "\nactivate\nend tell"
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             p.arguments = ["-e", script]
             p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-            do { try p.run() } catch {
-                let alert = NSAlert(); alert.messageText = "Terminal 로그 창을 열지 못했습니다."
-                alert.runModal()
-            }
+            do { try p.run() } catch { showTerminalError(chosen.displayName) }
         }
+    }
+
+    func showTerminalError(_ name: String) {
+        let alert = NSAlert()
+        alert.messageText = "\(name) 로그 창을 열지 못했습니다."
+        alert.runModal()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -602,7 +759,7 @@ if cliArgs.contains("--self-test") {
     precondition(readLineFD(pair[1]) == nil)
     close(pair[0]); close(pair[1]); pair.deallocate()
     precondition(shellQuote("a'b") == "'a'\\''b'")
-    print("Self-test passed (openconnect: \(findOpenConnect() ?? "not found"), terminal: \(findGhostty() != nil ? "Ghostty" : "Terminal.app")).")
+    print("Self-test passed (openconnect: \(findOpenConnect() ?? "not found"), terminal: \(resolveTerminalApp().displayName), sudoTouchID: \(canUseSudoTouchID())).")
     exit(0)
 }
 

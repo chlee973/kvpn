@@ -66,7 +66,8 @@ def header(badge, subtitle):
         return
     columns = shutil.get_terminal_size().columns
     image = ''
-    if os.environ.get('TERM_PROGRAM', '').lower() == 'ghostty' or 'GHOSTTY_RESOURCES_DIR' in os.environ:
+    term_program = os.environ.get('TERM_PROGRAM', '').lower()
+    if term_program in ('ghostty', 'wezterm') or 'GHOSTTY_RESOURCES_DIR' in os.environ or 'KITTY_WINDOW_ID' in os.environ:
         image = kitty_banner()
     art = ['  ╭───╮', ' ╭╯• •╰╮', ' ╰─ ▿ ─╯', '  ╰─' + style('♥', PINK) + '─╯']
     img_cols = banner_columns() if image else 9
