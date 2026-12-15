@@ -19,12 +19,24 @@ AMBER = ('251;191;36', 172)
 GRAY = ('148;163;184', 244)
 
 
+def _supports_kitty_graphics():
+    tp = os.environ.get('TERM_PROGRAM', '').lower()
+    if tp in ('apple_terminal', 'iterm.app', 'alacritty'):
+        return False
+    if tp in ('ghostty', 'wezterm'):
+        return True
+    return 'KITTY_WINDOW_ID' in os.environ or (not tp and 'GHOSTTY_RESOURCES_DIR' in os.environ)
+
+
 def _supports_truecolor():
+    tp = os.environ.get('TERM_PROGRAM', '').lower()
+    if tp == 'apple_terminal':
+        return False
+    if tp in ('ghostty', 'wezterm', 'iterm.app'):
+        return True
     if os.environ.get('COLORTERM', '').lower() in ('truecolor', '24bit'):
         return True
-    if os.environ.get('TERM_PROGRAM', '').lower() in ('ghostty', 'wezterm', 'iterm.app'):
-        return True
-    return 'GHOSTTY_RESOURCES_DIR' in os.environ or 'KITTY_WINDOW_ID' in os.environ
+    return 'KITTY_WINDOW_ID' in os.environ or (not tp and 'GHOSTTY_RESOURCES_DIR' in os.environ)
 
 
 def style(text, color, weight=''):
@@ -75,11 +87,10 @@ def header(badge, subtitle):
     if not sys.stdout.isatty():
         print(f'KVPN · {badge}\n{subtitle}\n', flush=True)
         return
+    sys.stdout.write('\033[2J\033[H')
+    sys.stdout.flush()
     columns = shutil.get_terminal_size().columns
-    image = ''
-    term_program = os.environ.get('TERM_PROGRAM', '').lower()
-    if term_program in ('ghostty', 'wezterm') or 'GHOSTTY_RESOURCES_DIR' in os.environ or 'KITTY_WINDOW_ID' in os.environ:
-        image = kitty_banner()
+    image = kitty_banner() if _supports_kitty_graphics() else ''
     art = [
         style('  ╭───╮', SKY),
         style(' ╭╯• •╰╮', SKY),
