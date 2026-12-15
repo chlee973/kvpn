@@ -207,10 +207,15 @@ def launch(forget=False, seoul=False):
             else:
                 applescript_app = 'Terminal'
                 worker_cmd = 'exec ' + ' '.join(shlex.quote(arg) for arg in worker_argv)
-                # do script without a target creates a dedicated window. Never close other windows.
+                # Reuse the blank startup window only if Terminal was not already running.
                 script = (
+                    'set wasRunning to application "Terminal" is running\n'
                     'tell application "Terminal"\n'
+                    'if (not wasRunning) and (count of windows) > 0 then\n'
+                    'set authTab to do script ' + json.dumps(worker_cmd) + ' in first tab of front window\n'
+                    'else\n'
                     'set authTab to do script ' + json.dumps(worker_cmd) + '\n'
+                    'end if\n'
                     'set authWindow to first window whose selected tab is authTab\n'
                     'set wid to id of authWindow\n'
                     'activate\n'

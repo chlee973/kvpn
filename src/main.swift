@@ -372,6 +372,8 @@ final class KVPN: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var logText = "KVPN 준비됨. 연결 버튼으로 학교 로그인을 시작하세요.\n"
     var logDirectory: String?
     var logViewer: Process?
+    var logWindowApp: String?
+    var logWindowID: Int?
     var timer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -731,6 +733,30 @@ final class KVPN: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func showLogs() {
         if let existing = logViewer, existing.isRunning { return }
+        if let appName = logWindowApp, let wid = logWindowID {
+            let focusScript = """
+            tell application "\(appName)"
+                if exists window id \(wid) then
+                    set index of window id \(wid) to 1
+                    activate
+                    return "focused"
+                end if
+            end tell
+            """
+            let check = Process()
+            let out = Pipe()
+            check.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            check.arguments = ["-e", focusScript]
+            check.standardOutput = out
+            check.standardError = FileHandle.nullDevice
+            if (try? check.run()) != nil {
+                check.waitUntilExit()
+                let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if text == "focused" { return }
+            }
+            logWindowApp = nil
+            logWindowID = nil
+        }
         if logDirectory == nil {
             var template = Array("/tmp/kvpn-logs.XXXXXX".utf8CString)
             guard let ptr = mkdtemp(&template) else { return }
@@ -783,21 +809,54 @@ final class KVPN: NSObject, NSApplicationDelegate, NSMenuDelegate {
             do { try p.run() } catch { showTerminalError(chosen.displayName) }
         case .iterm2:
             let cmd = [pythonExec, "-I", "-B", viewerScript, snapshotPath].map(shellQuote).joined(separator: " ")
-            let script = "tell application \"iTerm\"\ncreate window with default profile command " + appleQuote(cmd) + "\nactivate\nend tell"
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", script]
-            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-            do { try p.run() } catch { showTerminalError(chosen.displayName) }
+            let script = """
+            tell application "iTerm"
+                set logWin to (create window with default profile command \(appleQuote(cmd)))
+                set wid to id of logWin
+                activate
+                return wid
+            end tell
+            """
+            runAppleScriptLogWindow(appName: "iTerm", displayName: chosen.displayName, script: script)
         case .terminal:
             let cmd = "exec " + [pythonExec, "-I", "-B", viewerScript, snapshotPath].map(shellQuote).joined(separator: " ")
-            let script = "tell application \"Terminal\"\ndo script " + appleQuote(cmd) + "\nactivate\nend tell"
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            p.arguments = ["-e", script]
-            p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-            do { try p.run() } catch { showTerminalError(chosen.displayName) }
+            let script = """
+            set wasRunning to application "Terminal" is running
+            tell application "Terminal"
+                if (not wasRunning) and (count of windows) > 0 then
+                    set logTab to do script \(appleQuote(cmd)) in first tab of front window
+                else
+                    set logTab to do script \(appleQuote(cmd))
+                end if
+                set logWin to first window whose selected tab is logTab
+                set wid to id of logWin
+                activate
+                return wid
+            end tell
+            """
+            runAppleScriptLogWindow(appName: "Terminal", displayName: chosen.displayName, script: script)
         }
+    }
+
+    func runAppleScriptLogWindow(appName: String, displayName: String, script: String) {
+        let p = Process()
+        let out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script]
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.terminationHandler = { proc in
+            let text = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            DispatchQueue.main.async {
+                if proc.terminationStatus == 0, let wid = Int(text) {
+                    self.logWindowApp = appName
+                    self.logWindowID = wid
+                } else if proc.terminationStatus != 0 {
+                    self.showTerminalError(displayName)
+                }
+            }
+        }
+        do { try p.run() } catch { showTerminalError(displayName) }
     }
 
     func showTerminalError(_ name: String) {
