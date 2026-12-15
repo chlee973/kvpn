@@ -11,18 +11,29 @@ import unicodedata
 from pathlib import Path
 
 BANNER = Path(__file__).with_name('nubjuk-banner.png')
-SKY = '94;184;255'
-CYAN = '56;189;248'
-PINK = '255;107;138'
-MINT = '52;211;153'
-AMBER = '251;191;36'
-GRAY = '148;163;184'
+SKY = ('94;184;255', 33)
+CYAN = ('56;189;248', 31)
+PINK = ('255;107;138', 197)
+MINT = ('52;211;153', 29)
+AMBER = ('251;191;36', 172)
+GRAY = ('148;163;184', 244)
+
+
+def _supports_truecolor():
+    if os.environ.get('COLORTERM', '').lower() in ('truecolor', '24bit'):
+        return True
+    if os.environ.get('TERM_PROGRAM', '').lower() in ('ghostty', 'wezterm', 'iterm.app'):
+        return True
+    return 'GHOSTTY_RESOURCES_DIR' in os.environ or 'KITTY_WINDOW_ID' in os.environ
 
 
 def style(text, color, weight=''):
     if not sys.stdout.isatty():
         return text
-    return f'\033[{weight}38;2;{color}m{text}\033[0m'
+    rgb, code256 = color
+    if _supports_truecolor():
+        return f'\033[{weight}38;2;{rgb}m{text}\033[0m'
+    return f'\033[{weight}38;5;{code256}m{text}\033[0m'
 
 
 def width(text):
@@ -69,13 +80,18 @@ def header(badge, subtitle):
     term_program = os.environ.get('TERM_PROGRAM', '').lower()
     if term_program in ('ghostty', 'wezterm') or 'GHOSTTY_RESOURCES_DIR' in os.environ or 'KITTY_WINDOW_ID' in os.environ:
         image = kitty_banner()
-    art = ['  ╭───╮', ' ╭╯• •╰╮', ' ╰─ ▿ ─╯', '  ╰─' + style('♥', PINK) + '─╯']
+    art = [
+        style('  ╭───╮', SKY),
+        style(' ╭╯• •╰╮', SKY),
+        style(' ╰─ ▿ ─╯', SKY),
+        style('  ╰─', SKY) + style('♥', PINK) + style('─╯', SKY),
+    ]
     img_cols = banner_columns() if image else 9
     text_col = 2 + img_cols + 3
     beside = text_col - 1 + width(f'KVPN  〔{badge}〕') <= columns
     inline_subtitle = beside and text_col - 1 + width(subtitle) <= columns
     for row in range(4):
-        left = (image if row == 0 else '') if image else style(art[row], SKY)
+        left = (image if row == 0 else '') if image else art[row]
         right = ''
         if beside and row == 1:
             right = title
