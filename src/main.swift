@@ -257,7 +257,13 @@ func runTunnelHelper(socketPath: String, profile: VPNProfile, openconnectPath: S
 
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: openconnectPath)
-    proc.arguments = ["--protocol=nc", "--cookie-on-stdin", "--non-inter", profile.url]
+    var ocArgs = ["--protocol=nc", "--cookie-on-stdin", "--non-inter"]
+    if let caPath = Bundle.main.resourceURL?.appendingPathComponent("ca-bundle.pem").path,
+       FileManager.default.isReadableFile(atPath: caPath) {
+        ocArgs.append("--cafile=" + caPath)
+    }
+    ocArgs.append(profile.url)
+    proc.arguments = ocArgs
     proc.currentDirectoryURL = URL(fileURLWithPath: "/var/empty")
     proc.environment = [
         "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
