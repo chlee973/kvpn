@@ -87,7 +87,7 @@ def header(badge, subtitle):
     if not sys.stdout.isatty():
         print(f'KVPN · {badge}\n{subtitle}\n', flush=True)
         return
-    sys.stdout.write('\033[2J\033[H')
+    sys.stdout.write('\033[3J\033[2J\033[H')
     sys.stdout.flush()
     columns = shutil.get_terminal_size().columns
     image = kitty_banner() if _supports_kitty_graphics() else ''

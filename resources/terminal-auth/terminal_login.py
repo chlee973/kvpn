@@ -206,7 +206,7 @@ def launch(forget=False, seoul=False):
                 terminal_window_id = int(r.stdout.strip())
             else:
                 applescript_app = 'Terminal'
-                worker_cmd = 'exec ' + ' '.join(shlex.quote(arg) for arg in worker_argv)
+                worker_cmd = ' exec ' + ' '.join(shlex.quote(arg) for arg in worker_argv)
                 # Reuse the blank startup window only if Terminal was not already running.
                 script = (
                     'set wasRunning to application "Terminal" is running\n'

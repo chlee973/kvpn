@@ -819,7 +819,7 @@ final class KVPN: NSObject, NSApplicationDelegate, NSMenuDelegate {
             """
             runAppleScriptLogWindow(appName: "iTerm", displayName: chosen.displayName, script: script)
         case .terminal:
-            let cmd = "exec " + [pythonExec, "-I", "-B", viewerScript, snapshotPath].map(shellQuote).joined(separator: " ")
+            let cmd = " exec " + [pythonExec, "-I", "-B", viewerScript, snapshotPath].map(shellQuote).joined(separator: " ")
             let script = """
             set wasRunning to application "Terminal" is running
             tell application "Terminal"
